@@ -326,6 +326,44 @@ sessions. Update this file before pushing changes.
 
 ## Known Issues
 
+- Statusd CPU storms with linked Git worktrees (review of 2026-11-30, not yet
+  fixed). Seen live: after about 5 hours `nemovcs statusd` sat at 100% of a
+  core with 1.1 GB RSS while Nemo was open on `chibios-git` (21 cached
+  repositories, 17 of them linked worktrees of `chibios-master`). Measured on
+  a fresh daemon:
+  - Every worktree monitors the shared `common_gitdir`, its `refs`,
+    `refs/heads`, `refs/tags` and `packed-refs` on its own
+    (`statusd_monitor.monitor_paths()`), so 17 worktrees put 85 watches on
+    the same 5 paths, and `is_vcs_metadata_path()` marks every one of them
+    stale on any write there. One `touch` of `chibios-master/.git/FETCH_HEAD`
+    gave 17 rescans and 17 `StatusChanged` signals. A storm costs about
+    4.6 s of CPU, 4.2 s of it in the `git` child processes, plus Nemo work
+    (20 storms cost Nemo 1.3 s). Triggers are any fetch, commit or ref
+    update in the repository and any index refresh of the main worktree
+    (`git status` in `chibios-master`, IDE Git plugins, shell prompts), since
+    the main worktree's `index`, `HEAD`, `FETCH_HEAD` and `ORIG_HEAD` live in
+    the common directory.
+  - Scans run with `GIT_OPTIONAL_LOCKS=0` and never write refreshed stat
+    data back, so a worktree whose index has stale stat information pays the
+    full content check on every scan: 5 of the 17 ChibiOS worktrees took
+    about 0.7 s per scan, the others about 0.03 s. One normal
+    `git status`/`git update-index --refresh` in the worktree fixes it until
+    the next mass checkout or build.
+  - `finish_scan_entry()` notifies `StatusChanged` even when the rescan result
+    is identical, so Nemo invalidates and re-queries every visible item of the
+    worktree for nothing.
+  - No per-worktree minimum interval between rescans besides the 0.75 s
+    debounce, storms can follow each other back to back.
+  - `is_unversioned_directory()` runs `startswith()` over every tracked path
+    (about 9500 per ChibiOS worktree) for each directory Nemo shows, and over
+    all of them for any untracked directory.
+  - `StatusDaemonCore.changed_worktrees` gets an entry on every scan
+    completion and is never read or cleared (small unbounded growth).
+  - The 1.1 GB RSS is not explained: 60 forced storms on a fresh daemon moved
+    RSS from 59 MB to 65 MB and then it stayed flat. Something else
+    accumulated in the long-running process; reproduce with `tracemalloc` or
+    a per-entry size dump before guessing.
+
 - The external branch-switch refresh and vanished-worktree eviction paths have
   unit coverage but still need live validation through the installed daemon,
   especially removal of SVN working copies and linked Git worktrees while Nemo
@@ -339,6 +377,30 @@ sessions. Update this file before pushing changes.
 
 ## Next Likely Tasks
 
+- Fix the linked-worktree rescan storms described under Known Issues, in this
+  order:
+  1. One monitor set per `common_gitdir`, dispatching to the cached worktrees
+     sharing it, instead of duplicate monitors per worktree.
+  2. Filter common-directory events per worktree: a linked worktree ignores
+     the main worktree's `index`, `HEAD`, `ORIG_HEAD`, `FETCH_HEAD`,
+     `COMMIT_EDITMSG` and `*.lock`, and reacts only to its own branch ref
+     (`refs/heads/<branch>`) and `packed-refs`; the main worktree keeps
+     reacting to its own files there.
+  3. Notify `StatusChanged` only when statuses, tracked paths, head label,
+     remote or error actually changed.
+  4. A per-worktree minimum rescan interval (a few seconds) on top of the
+     debounce.
+  5. Precompute the set of tracked directories at scan time so
+     `is_unversioned_directory()` is a set lookup.
+  6. Drop or bound `StatusDaemonCore.changed_worktrees`.
+  7. Decide whether statusd may refresh the index (`git update-index -q
+     --refresh`) when a scan is slow; its index write must then be treated as
+     a scan echo, also for the main worktree whose index is in the common
+     directory.
+  Validate live on `chibios-git`: a `touch` of
+  `chibios-master/.git/FETCH_HEAD` should rescan only `chibios-master`, and
+  `dbus-monitor --session "type='signal',member='StatusChanged'"` plus the
+  daemon's `/proc/<pid>/stat` utime+stime+cutime+cstime give the cost.
 - Restart Nemo and leave it open on `chibios-git` for a while, then confirm
   clicks stay responsive. If stalls remain, the next suspects in the same
   `on_daemon_status_changed` path are the synchronous `GetStatus` DBus round
